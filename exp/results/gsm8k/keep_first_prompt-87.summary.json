@@ -1,0 +1,70 @@
+{
+  "backend": "native",
+  "protocol_sha256": "15a3300477f6e19af5a4e864d5f6f438175b8b0fb0ed6f8d39dd5deb929b7167",
+  "source": {
+    "sha": "b26eaeb595bfd5267feede55e3a47cde64eaa0ae",
+    "diff": "diff --git a/vllm_rlt/models/ouro.py b/vllm_rlt/models/ouro.py\nindex e9ad28a..dd36338 100644\n--- a/vllm_rlt/models/ouro.py\n+++ b/vllm_rlt/models/ouro.py\n@@ -1,5 +1,6 @@\n \"\"\"Ouro's recurrent layer execution on vLLM's dense model components.\"\"\"\n \n+import os\n from collections import defaultdict\n from dataclasses import dataclass\n \n@@ -22,6 +23,25 @@ def _backfill_kv(layer, key, value):\n     unified_kv_cache_update(key, value, layer.layer_name)\n \n \n+# Experiment only (RFC 238, 3.4): copy the KV of the last pass of a decoded token\n+# into the caches of shallower depths, from the given layer up. Later tokens then\n+# read that KV, as they would with one shared KV copy; the layers below keep their\n+# own KV. All caches stay allocated, so this measures accuracy, not memory.\n+# With the \"+prompt\" suffix, the copy is also done for each prefill chunk, so\n+# later chunks and decoded tokens also read the shared KV of the prompt.\n+EXP_POLICY = os.environ.get(\"RLT_EXP_KV_POLICY\", \"per_pass\")\n+EXP_SHARE_PROMPT = EXP_POLICY.endswith(\"+prompt\")\n+EXP_SHARED_FROM_LAYER = {\n+    \"per_pass\": {},\n+    \"decode_last\": {0: 0, 1: 0, 2: 0},\n+    \"decode_keep_first\": {1: 0, 2: 0},\n+    \"share_3_4\": {2: 0},\n+    \"keep_first_l0\": {0: 1, 1: 0, 2: 0},\n+    \"keep_first_l0_3\": {0: 4, 1: 0, 2: 0},\n+    \"keep_first_l0_7\": {0: 8, 1: 0, 2: 0},\n+}[EXP_POLICY.removesuffix(\"+prompt\")]\n+\n+\n def _mask_slot_mapping(slot_mapping, active):\n     \"\"\"Share masked tensors across layer names attached to the same KV group.\"\"\"\n     by_tensor = {}\n@@ -145,7 +165,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):\n             positions,\n             state.hidden_states,\n             span.depth,\n-            capture_kv=not span.prefill and span.depth + 1 < self.config.total_ut_steps,\n+            capture_kv=(\n+                not span.prefill\n+                and (span.depth + 1 < self.config.total_ut_steps or bool(EXP_SHARED_FROM_LAYER))\n+            )\n+            or (EXP_SHARE_PROMPT and span.last_core),\n         )\n         adaptive_exit = False\n         if span.exit_threshold is not None and not span.last_core:\n@@ -165,6 +189,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):\n             for layer, (key, value) in zip(self.model.layers, kv):\n                 for cache in layer.pass_caches[span.depth :]:\n                     _backfill_kv(cache, key, value)\n+            if EXP_SHARED_FROM_LAYER and span.last_core and (not span.prefill or EXP_SHARE_PROMPT):\n+                layer_kv = list(zip(self.model.layers, kv, strict=True))\n+                for depth, first_layer in EXP_SHARED_FROM_LAYER.items():\n+                    for layer, (key, value) in layer_kv[first_layer:]:\n+                        _backfill_kv(layer._get_attention_for_depth(depth), key, value)\n         else:\n             state.hidden_states = hidden_states\n             states[span.token_start] = state\n@@ -228,6 +257,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):\n             )\n \n         backfill = defaultdict(list)\n+        shared = defaultdict(list)\n         for span, state, (start, end) in zip(step.ordered_spans, states, ranges, strict=True):\n             if span.last_core or span.request_id in exit_ids:\n                 if span.check_exit:\n@@ -235,6 +265,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):\n                 if not span.prefill:\n                     for depth in range(span.depth + 1, self.config.total_ut_steps):\n                         backfill[depth].extend(range(start, end))\n+                if span.last_core and (not span.prefill or EXP_SHARE_PROMPT):\n+                    for depth in EXP_SHARED_FROM_LAYER:\n+                        shared[depth].extend(range(start, end))\n             else:\n                 state.hidden_states = hidden_states[start:end].clone()\n                 step.states_by_request[span.request_id][span.token_start] = state\n@@ -243,6 +276,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):\n                 _, ctx.slot_mapping = build_slots(row_ids)\n                 for layer, (key, value) in zip(self.model.layers, kv, strict=True):\n                     _backfill_kv(layer._get_attention_for_depth(depth), key, value)\n+            layer_kv = list(zip(self.model.layers, kv, strict=True))\n+            for depth, row_ids in shared.items():\n+                _, ctx.slot_mapping = build_slots(row_ids)\n+                for layer, (key, value) in layer_kv[EXP_SHARED_FROM_LAYER[depth] :]:\n+                    _backfill_kv(layer._get_attention_for_depth(depth), key, value)\n         finally:\n             ctx.slot_mapping = slots\n         return hidden_states\n",
+    "packages": {
+      "torch": "2.13.0",
+      "transformers": "4.55.0",
+      "lm-eval": "0.4.9.2",
+      "datasets": "3.6.0",
+      "tokenizers": "0.21.4",
+      "triton": "3.7.1"
+    }
+  },
+  "cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16
+  ],
+  "split": "test",
+  "expected_examples": 87,
+  "max_regression_pp": 1.0,
+  "min_reference_accuracy_pct": null,
+  "loops": 4,
+  "exit": {
+    "mode": "ouro",
+    "threshold": 1.0,
+    "min_loops": 4,
+    "max_loops": 4,
+    "async_scheduling": false
+  },
+  "endpoint": "http://localhost:8000",
+  "served_model": "ouro",
+  "step_log": "/results/20261206-065759-gsm8k87-cap256-decode_keep_first+prompt/server.log",
+  "complete": true,
+  "prompt_mode": "raw",
+  "scorer": "lm_eval_strict",
+  "examples": 87,
+  "accuracy": 0.5977011494252874,
+  "correct": 52,
+  "unparseable": 22,
+  "length_limited": 1,
+  "generated_tokens_per_question_mean": 100.6896551724138,
+  "depth": {
+    "decode_tokens": 8673,
+    "mean_decode_depth": 4.0,
+    "decode_depth_histogram": {
+      "4": 8673
+    },
+    "decode_loops_per_question_mean": 398.7586206896552
+  },
+  "load_seconds": 7.560000000239597e-06,
+  "generation_and_scoring_seconds": 822.0385457750001,
+  "samples_sha256": "cd506cfb71785cab149fb546b954f620017de0429461d51f2ab8b3920c5b2af5"
+}

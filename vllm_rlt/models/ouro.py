@@ -1,5 +1,6 @@
 """Ouro's recurrent layer execution on vLLM's dense model components."""
 
+import os
 from collections import defaultdict
 from dataclasses import dataclass
 
@@ -20,6 +21,25 @@ def _backfill_kv(layer, key, value):
     key = key.view(-1, layer.num_kv_heads, layer.head_size)
     value = value.view(-1, layer.num_kv_heads, layer.head_size_v)
     unified_kv_cache_update(key, value, layer.layer_name)
+
+
+# Experiment only (RFC 238, 3.4): copy the KV of the last pass of a decoded token
+# into the caches of shallower depths, from the given layer up. Later tokens then
+# read that KV, as they would with one shared KV copy; the layers below keep their
+# own KV. All caches stay allocated, so this measures accuracy, not memory.
+# With the "+prompt" suffix, the copy is also done for each prefill chunk, so
+# later chunks and decoded tokens also read the shared KV of the prompt.
+EXP_POLICY = os.environ.get("RLT_EXP_KV_POLICY", "per_pass")
+EXP_SHARE_PROMPT = EXP_POLICY.endswith("+prompt")
+EXP_SHARED_FROM_LAYER = {
+    "per_pass": {},
+    "decode_last": {0: 0, 1: 0, 2: 0},
+    "decode_keep_first": {1: 0, 2: 0},
+    "share_3_4": {2: 0},
+    "keep_first_l0": {0: 1, 1: 0, 2: 0},
+    "keep_first_l0_3": {0: 4, 1: 0, 2: 0},
+    "keep_first_l0_7": {0: 8, 1: 0, 2: 0},
+}[EXP_POLICY.removesuffix("+prompt")]
 
 
 def _mask_slot_mapping(slot_mapping, active):
@@ -145,7 +165,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             positions,
             state.hidden_states,
             span.depth,
-            capture_kv=not span.prefill and span.depth + 1 < self.config.total_ut_steps,
+            capture_kv=(
+                not span.prefill
+                and (span.depth + 1 < self.config.total_ut_steps or bool(EXP_SHARED_FROM_LAYER))
+            )
+            or (EXP_SHARE_PROMPT and span.last_core),
         )
         adaptive_exit = False
         if span.exit_threshold is not None and not span.last_core:
@@ -165,6 +189,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             for layer, (key, value) in zip(self.model.layers, kv):
                 for cache in layer.pass_caches[span.depth :]:
                     _backfill_kv(cache, key, value)
+            if EXP_SHARED_FROM_LAYER and span.last_core and (not span.prefill or EXP_SHARE_PROMPT):
+                layer_kv = list(zip(self.model.layers, kv, strict=True))
+                for depth, first_layer in EXP_SHARED_FROM_LAYER.items():
+                    for layer, (key, value) in layer_kv[first_layer:]:
+                        _backfill_kv(layer._get_attention_for_depth(depth), key, value)
         else:
             state.hidden_states = hidden_states
             states[span.token_start] = state
@@ -228,6 +257,7 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             )
 
         backfill = defaultdict(list)
+        shared = defaultdict(list)
         for span, state, (start, end) in zip(step.ordered_spans, states, ranges, strict=True):
             if span.last_core or span.request_id in exit_ids:
                 if span.check_exit:
@@ -235,6 +265,9 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
                 if not span.prefill:
                     for depth in range(span.depth + 1, self.config.total_ut_steps):
                         backfill[depth].extend(range(start, end))
+                if span.last_core and (not span.prefill or EXP_SHARE_PROMPT):
+                    for depth in EXP_SHARED_FROM_LAYER:
+                        shared[depth].extend(range(start, end))
             else:
                 state.hidden_states = hidden_states[start:end].clone()
                 step.states_by_request[span.request_id][span.token_start] = state
@@ -242,6 +275,11 @@ class LoopOuroForCausalLM(LlamaForCausalLM):
             for depth, row_ids in backfill.items():
                 _, ctx.slot_mapping = build_slots(row_ids)
                 for layer, (key, value) in zip(self.model.layers, kv, strict=True):
+                    _backfill_kv(layer._get_attention_for_depth(depth), key, value)
+            layer_kv = list(zip(self.model.layers, kv, strict=True))
+            for depth, row_ids in shared.items():
+                _, ctx.slot_mapping = build_slots(row_ids)
+                for layer, (key, value) in layer_kv[EXP_SHARED_FROM_LAYER[depth] :]:
                     _backfill_kv(layer._get_attention_for_depth(depth), key, value)
         finally:
             ctx.slot_mapping = slots
