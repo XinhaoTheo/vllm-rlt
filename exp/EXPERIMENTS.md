@@ -112,11 +112,12 @@ Lost / gained questions against per-pass, with the exact McNemar p (not correcte
 GSM8K-87 cannot resolve a difference of a few questions. The number of changed outputs
 follows the teacher-forced KL: A+prompt 46 and B 49, C 66 and B+prompt 68. B+prompt
 changes as many outputs as C, and earlier, although its mean KL is lower (0.0115 against
-0.0147). The probable cause is where the change starts: prompt sharing changes the
-next-token distribution from the first output position, but a decode-only policy starts
-near zero and grows with the position. In the first 32 output positions the KL is B
-0.0030, A+prompt 0.0031, C 0.0072 and B+prompt 0.011 (E7, E9). Of the 8 strict losses of
-A+prompt, 4 change only the form of the answer ("$12", or "The answer is 12 - 9 = 3.").
+0.0147). The probable cause is where the change starts: prompt sharing changes the next-
+token distribution from the first output position, but a decode-only policy starts near
+zero and grows with the position. In the first 32 output positions the KL is B 0.0030,
+A+prompt 0.0031, C 0.0072 and B+prompt 0.011 (E7, E9). Of the 8 strict losses of
+A+prompt, 4 change only the form of the answer: 3 add "$" (for example "The answer is
+$21."), and 1 is "The answer is 12 - 9 = 3.".
 
 ## Files in `results/`
 
